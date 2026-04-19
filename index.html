@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Angry Birds - 65 Levels</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #1a1a2e; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  min-height: 100vh; font-family: system-ui, sans-serif; overflow: hidden; touch-action: none; user-select: none;
+}
+#gameContainer {
+  position: relative; border: 3px solid #e94560; border-radius: 12px;
+  overflow: hidden; box-shadow: 0 0 40px rgba(233, 69, 96, 0.3); background: #000; max-width: 100vw;
+}
+canvas { display: block; cursor: grab; width: 100%; height: auto; }
+canvas:active { cursor: grabbing; }
+#ui {
+  position: absolute; top: 10px; left: 10px; right: 10px;
+  display: flex; justify-content: space-between; pointer-events: none; z-index: 10;
+}
+#ui > div {
+  background: rgba(0,0,0,0.6); padding: 8px 14px; border-radius: 20px;
+  color: #fff; font-size: 15px; font-weight: bold; backdrop-filter: blur(6px);
+}
+#message {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  background: rgba(0,0,0,0.85); padding: 25px 40px; border-radius: 20px;
+  color: #fff; font-size: 26px; font-weight: bold; text-align: center;
+  display: none; z-index: 20; border: 2px solid #e94560;
+}
+#message button {
+  margin-top: 15px; padding: 10px 25px; font-size: 18px; background: #e94560;
+  color: #fff; border: none; border-radius: 25px; cursor: pointer; font-weight: bold;
+  transition: transform 0.15s; pointer-events: auto;
+}
+#message button:hover { transform: scale(1.05); background: #ff5a75; }
+#hint {
+  position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%);
+  color: rgba(255,255,255,0.7); font-size: 13px; pointer-events: none; z-index: 10; text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+}
+</style>
+</head>
+<body>
+<div id="gameContainer">
+  <canvas id="gameCanvas"></canvas>
+  <div id="ui">
+    <div id="scoreDisplay">⭐ 0</div>
+    <div id="birdsDisplay">🐦 5</div>
+    <div id="levelDisplay">📋 1</div>
+  </div>
+  <div id="message"><div id="messageText"></div><button onclick="restartGame()">🔄 Заново</button></div>
+  <!-- 🔑 Обновлено описание -->
+  <div id="hint">Тяните птицу и отпускайте! ⚫ Чёрная взорвётся автоматически через 5с после касания земли. 🟡 Жёлтая: ускорение по клику.</div>
+</div>
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const W = 1200, H = 600;
+canvas.width = W; canvas.height = H;
+const GRAVITY = 0.35, FRICTION = 0.98, GROUND_Y = H - 60;
+const SLING = { x: 160, y: GROUND_Y - 80 }, MAX_DRAG = 100;
+let score = 0, currentLevel = 0, gameOver = false;
+let dragging = false, birdLaunched = false, settleTimer = 0;
+let currentBird = null, birdQueue = [];
+let blocks = [], pigs = [], particles = [], trail = [];
+let shake = 0;
+
+function getPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  const sx = W / rect.width, sy = H / rect.height;
+  const cx = e.clientX ?? e.touches?.[0]?.clientX ?? 0;
+  const cy = e.clientY ?? e.touches?.[0]?.clientY ?? 0;
+  return { x: (cx - rect.left) * sx, y: (cy - rect.top) * sy };
+}
+canvas.addEventListener('pointerdown', e => {
+  if (gameOver || !currentBird || birdLaunched) return;
+  const p = getPos(e);
+  if (Math.hypot(p.x - SLING.x, p.y - SLING.y) < 80) {
+    dragging = true; canvas.setPointerCapture(e.pointerId);
+    currentBird.x = p.x; currentBird.y = p.y;
+  }
+});
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return; e.preventDefault();
+  const p = getPos(e); let dx = p.x - SLING.x, dy = p.y - SLING.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist > MAX_DRAG) { dx = (dx/dist)*MAX_DRAG; dy = (dy/dist)*MAX_DRAG; }
+  currentBird.x = SLING.x + dx; currentBird.y = SLING.y + dy;
+});
+const launch = () => {
+  if (!dragging) return; dragging = false;
+  const dx = SLING.x - currentBird.x, dy = SLING.y - currentBird.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 15) { currentBird.x = SLING.x; currentBird.y = SLING.y; return; }
+  const power = Math.min(dist * 0.18, 18);
+  const angle = Math.atan2(dy, dx);
+  currentBird.vx = Math.cos(angle) * power; currentBird.vy = Math.sin(angle) * power;
+  currentBird.angularVel = (Math.random()-0.5)*0.2;
+  birdLaunched = true; settleTimer = 0;
+};
+canvas.addEventListener('pointerup', launch);
+canvas.addEventListener('pointercancel', launch);
+
+// 🔑 ИСПРАВЛЕНИЕ: Чёрная птица больше не реагирует на клик
+canvas.addEventListener('click', e => {
+  if (birdLaunched && currentBird?.active && !currentBird.abilityUsed) {
+    if (currentBird.type === 'black') return; // ⛔ Взрыв по клику отключён
+    currentBird.activateAbility();
+  }
+});
+
+class Bird {
+  constructor(x,y,type='red'){
+    this.x=x;this.y=y;this.vx=0;this.vy=0;
+    this.radius=type==='big'?22:type==='yellow'?16:18;
+    this.type=type;this.mass=type==='big'?3:type==='yellow'?0.8:1;
+    this.active=true;this.abilityUsed=false;this.angle=0;this.angularVel=0;
+    this.groundTouchTime=0; this.explodeTimeout=null;
+  }
+  update(){
+    if(!this.active) return;
+    if(!birdLaunched) { if(!dragging){this.x=SLING.x;this.y=SLING.y;} this.vx=0;this.vy=0; return; }
+    this.vy+=GRAVITY;this.x+=this.vx;this.y+=this.vy;this.angle+=this.angularVel;
+    if(Math.abs(this.vx)>1||Math.abs(this.vy)>1)trail.push({x:this.x,y:this.y,life:25,max:25,r:this.radius*0.3,c:this.type==='yellow'?'#FFD700':this.type==='big'?'#FF6B35':this.type==='black'?'#555':'#e94560'});
+    if(this.y+this.radius>GROUND_Y){
+      this.y=GROUND_Y-this.radius;this.vy*=-0.5;this.vx*=0.99;
+      if(this.type==='black' && !this.abilityUsed && !this.groundTouchTime){
+        this.groundTouchTime = Date.now();
+        this.explodeTimeout = setTimeout(() => {
+          if(this.active && this.type==='black' && !this.abilityUsed) this.explode();
+        }, 5000);
+      }
+    }
+    if(this.x-this.radius<0){this.x=this.radius;this.vx*=-0.5;}
+    if(this.x+this.radius>W){this.x=W-this.radius;this.vx*=-0.5;}
+    if(this.y-this.radius<0){this.y=this.radius;this.vy*=-0.5;}
+  }
+  draw(){
+    if(!this.active)return;ctx.save();ctx.translate(this.x,this.y);ctx.rotate(this.angle);
+    let c=this.type==='yellow'?'#FFD700':this.type==='big'?'#FF6B35':this.type==='black'?'#222':this.type==='blue'?'#4A90D9':'#e94560';
+    let b=this.type==='yellow'?'#FFF8DC':this.type==='big'?'#FFB088':this.type==='black'?'#555':this.type==='blue'?'#87CEEB':'#ff8a9e';
+    ctx.beginPath();ctx.arc(0,0,this.radius,0,Math.PI*2);ctx.fillStyle=c;ctx.fill();ctx.strokeStyle='#000';ctx.lineWidth=2;ctx.stroke();
+    ctx.beginPath();ctx.arc(0,this.radius*0.2,this.radius*0.5,0,Math.PI*2);ctx.fillStyle=b;ctx.fill();
+    const ex=this.radius*0.25,ey=-this.radius*0.15,er=this.radius*0.22;
+    ctx.beginPath();ctx.arc(-ex,ey,er,0,Math.PI*2);ctx.fillStyle='#fff';ctx.fill();ctx.beginPath();ctx.arc(-ex+1,ey,er*0.55,0,Math.PI*2);ctx.fillStyle='#000';ctx.fill();
+    ctx.beginPath();ctx.arc(ex,ey,er,0,Math.PI*2);ctx.fillStyle='#fff';ctx.fill();ctx.beginPath();ctx.arc(ex+1,ey,er*0.55,0,Math.PI*2);ctx.fillStyle='#000';ctx.fill();
+    ctx.beginPath();ctx.moveTo(this.radius*0.1,this.radius*0.15);ctx.lineTo(this.radius*0.5,this.radius*0.2);ctx.lineTo(this.radius*0.1,this.radius*0.4);ctx.closePath();ctx.fillStyle='#FF8C00';ctx.fill();
+    if(this.type==='black' && this.groundTouchTime && !this.abilityUsed) {
+      const timeLeft = 5 - (Date.now()-this.groundTouchTime)/1000;
+      if(timeLeft > 0) {
+        ctx.fillStyle='#FF0000';ctx.font='bold 18px sans-serif';ctx.textAlign='center';
+        ctx.fillText(Math.ceil(timeLeft)+'',0,-this.radius-18);
+        ctx.strokeStyle='#FF4500';ctx.lineWidth=2;
+        const t = (Date.now() % 200) / 200;
+        ctx.beginPath();ctx.moveTo(0,-this.radius);
+        ctx.quadraticCurveTo(5+Math.sin(t*Math.PI*2)*3,-this.radius-10,2,-this.radius-14);ctx.stroke();
+        ctx.fillStyle='#FFD700';ctx.beginPath();ctx.arc(2,-this.radius-14,3,0,Math.PI*2);ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+  activateAbility(){
+    // 🔑 Защита: чёрная птица не активируется вручную
+    if(this.abilityUsed || !this.active || this.type === 'black') return;
+    if(this.type==='yellow'){const s=Math.hypot(this.vx,this.vy),a=Math.atan2(this.vy,this.vx);this.vx=Math.cos(a)*s*2.5;this.vy=Math.sin(a)*s*2.5;spawn(this.x,this.y,'#FFD700',8);}
+  }
+  explode(){
+    if(this.explodeTimeout)clearTimeout(this.explodeTimeout);
+    this.abilityUsed=true;
+    spawn(this.x,this.y,'#FF4500',25);spawn(this.x,this.y,'#FFD700',15);spawn(this.x,this.y,'#FF0000',10);shake=12;
+    const R=110,F=11;
+    blocks.forEach(b=>{const dx=b.x-this.x,dy=b.y-this.y,d=Math.hypot(dx,dy);if(d<R+b.width/2){const p=(1-d/R)*F;b.vx+=dx/d*p;b.vy+=dy/d*p;b.health-=40;}});
+    pigs.forEach(p=>{const dx=p.x-this.x,dy=p.y-this.y,d=Math.hypot(dx,dy);if(d<R+p.radius){const f=(1-d/R)*F;p.vx+=dx/d*f;p.vy+=dy/d*f;p.health-=70;}});
+    this.active=false;
+  }
+}
+
+class Block {
+  constructor(x,y,w,h,type='wood'){
+    this.x=x;this.y=y;this.width=w;this.height=h;this.vx=0;this.vy=0;this.type=type;this.angle=0;this.angularVel=0;this.active=true;
+    if(type==='wood'){this.maxHealth=60;this.color='#DEB887';this.mass=1;}
+    else if(type==='stone'){this.maxHealth=120;this.color='#808080';this.mass=2;}
+    else if(type==='glass'){this.maxHealth=25;this.color='rgba(173,216,230,0.85)';this.mass=0.5;}
+    else{this.maxHealth=35;this.color='rgba(135,206,250,0.75)';this.mass=0.6;}
+    this.health=this.maxHealth;
+  }
+  get l(){return this.x-this.width/2;} get r(){return this.x+this.width/2;} get t(){return this.y-this.height/2;} get b(){return this.y+this.height/2;}
+  update(){
+    if(!this.active)return;this.vy+=GRAVITY;this.x+=this.vx;this.y+=this.vy;this.angle+=this.angularVel;this.vx*=FRICTION;this.angularVel*=0.97;
+    if(this.y+this.height/2>GROUND_Y){this.y=GROUND_Y-this.height/2;this.vy*=-0.4;if(Math.abs(this.vy)<0.5)this.vy=0;}
+    if(this.x-this.width/2<0){this.x=this.width/2;this.vx*=-0.4;}if(this.x+this.width/2>W){this.x=W-this.width/2;this.vx*=-0.4;}
+    if(Math.hypot(this.vx,this.vy)>7)this.health-=Math.hypot(this.vx,this.vy)*0.4;if(this.health<=0)this.destroy();
+  }
+  destroy(){this.active=false;score+=this.type==='stone'?50:this.type==='wood'?30:20;spawn(this.x,this.y,this.color,6);}
+  draw(){
+    if(!this.active)return;ctx.save();ctx.translate(this.x,this.y);ctx.rotate(this.angle);
+    const hw=this.width/2,hh=this.height/2;ctx.fillStyle=this.color;ctx.fillRect(-hw,-hh,this.width,this.height);
+    ctx.strokeStyle=this.type==='glass'?'rgba(100,180,220,0.8)':'rgba(0,0,0,0.3)';ctx.lineWidth=1.5;ctx.strokeRect(-hw,-hh,this.width,this.height);
+    if(this.type==='wood'){ctx.strokeStyle='rgba(139,90,43,0.25)';ctx.lineWidth=1;for(let i=-hh+4;i<hh;i+=7){ctx.beginPath();ctx.moveTo(-hw,i);ctx.lineTo(hw,i);ctx.stroke();}}
+    const dmg=1-this.health/this.maxHealth;if(dmg>0.3){ctx.strokeStyle='rgba(0,0,0,0.4)';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(-hw*0.4,-hh*0.3);ctx.moveTo(0,0);ctx.lineTo(hw*0.3,hh*0.4);ctx.stroke();}
+    ctx.restore();
+  }
+}
+
+class Pig {
+  constructor(x,y,size='medium'){
+    this.x=x;this.y=y;this.vx=0;this.vy=0;this.radius=size==='big'?25:size==='small'?15:size==='boss'?35:20;this.size=size;this.active=true;
+    this.health=size==='boss'?200:size==='big'?80:size==='small'?30:50;this.maxHealth=this.health;this.mass=size==='boss'?4:size==='big'?2:size==='small'?0.5:1;
+    this.angle=0;this.angularVel=0;this.blink=Math.random()*200;
+  }
+  update(){
+    if(!this.active)return;this.vy+=GRAVITY;this.x+=this.vx;this.y+=this.vy;this.angle+=this.angularVel;this.vx*=FRICTION;this.angularVel*=0.97;
+    if(this.y+this.radius>GROUND_Y){this.y=GROUND_Y-this.radius;this.vy*=-0.3;if(Math.abs(this.vy)<0.5)this.vy=0;}
+    if(this.x-this.radius<0){this.x=this.radius;this.vx*=-0.4;}if(this.x+this.radius>W){this.x=W-this.radius;this.vx*=-0.4;}
+    if(Math.hypot(this.vx,this.vy)>5)this.health-=Math.hypot(this.vx,this.vy)*0.7;
+    if(this.health<=0)this.destroy();this.blink--;if(this.blink<=0)this.blink=Math.random()*180+80;
+  }
+  destroy(){this.active=false;score+=this.size==='boss'?1000:this.size==='big'?500:this.size==='small'?300:400;spawn(this.x,this.y,'#90EE90',12);spawn(this.x,this.y,'#FFD700',5);shake=4;}
+  draw(){
+    if(!this.active)return;ctx.save();ctx.translate(this.x,this.y);ctx.rotate(this.angle);const r=this.radius;
+    ctx.beginPath();ctx.arc(0,0,r,0,Math.PI*2);ctx.fillStyle=this.size==='boss'?'#2E8B57':'#90EE90';ctx.fill();ctx.strokeStyle='#228B22';ctx.lineWidth=2;ctx.stroke();
+    if(this.size==='boss'){ctx.beginPath();ctx.arc(0,0,r*0.3,0,Math.PI*2);ctx.fillStyle='rgba(255,215,0,0.4)';ctx.fill();}
+    ctx.beginPath();ctx.ellipse(0,r*0.15,r*0.4,r*0.3,0,0,Math.PI*2);ctx.fillStyle='#7CCD7C';ctx.fill();ctx.strokeStyle='#228B22';ctx.lineWidth=1;ctx.stroke();
+    ctx.beginPath();ctx.ellipse(-r*0.12,r*0.15,r*0.07,r*0.1,0,0,Math.PI*2);ctx.fillStyle='#228B22';ctx.fill();ctx.beginPath();ctx.ellipse(r*0.12,r*0.15,r*0.07,r*0.1,0,0,Math.PI*2);ctx.fill();
+    const ey=-r*0.2,ex=r*0.25,er=r*0.18;
+    if(this.blink>=5){ctx.beginPath();ctx.arc(-ex,ey,er,0,Math.PI*2);ctx.fillStyle='#fff';ctx.fill();ctx.beginPath();ctx.arc(-ex+1,ey,er*0.55,0,Math.PI*2);ctx.fillStyle='#000';ctx.fill();ctx.beginPath();ctx.arc(ex,ey,er,0,Math.PI*2);ctx.fillStyle='#fff';ctx.fill();ctx.beginPath();ctx.arc(ex+1,ey,er*0.55,0,Math.PI*2);ctx.fillStyle='#000';ctx.fill();}
+    ctx.beginPath();ctx.ellipse(-r*0.7,-r*0.6,r*0.2,r*0.3,-0.3,0,Math.PI*2);ctx.fillStyle=this.size==='boss'?'#2E8B57':'#90EE90';ctx.fill();ctx.strokeStyle='#228B22';ctx.lineWidth=1.5;ctx.stroke();ctx.beginPath();ctx.ellipse(r*0.7,-r*0.6,r*0.2,r*0.3,0.3,0,Math.PI*2);ctx.fill();ctx.stroke();
+    if(this.health<this.maxHealth){const bw=r*1.4,bh=3,by=-r-8;ctx.fillStyle='rgba(0,0,0,0.5)';ctx.fillRect(-bw/2,by,bw,bh);ctx.fillStyle=this.health>this.maxHealth*0.5?'#4CAF50':'#FF5722';ctx.fillRect(-bw/2,by,bw*(this.health/this.maxHealth),bh);}
+    ctx.restore();
+  }
+}
+
+function spawn(x,y,c,n){for(let i=0;i<n;i++)particles.push({x,y,vx:(Math.random()-0.5)*8,vy:(Math.random()-0.5)*8-2,life:25+Math.random()*20,max:45,r:2+Math.random()*3,c});}
+
+// ==================== 65 УРОВНЕЙ ====================
+const L = [];
+L.push({name:"Начало",birds:['red','red','red','red','red'],s:()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(700,GROUND_Y-25,20,50,'wood'),new Block(750,GROUND_Y-25,20,50,'wood'),new Block(725,GROUND_Y-60,70,20,'wood'));pigs.push(new Pig(725,GROUND_Y-20,'small'));}});
+L.push({name:"Стекло",birds:['red','yellow','red','red','red'],s:()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(650,GROUND_Y-25,20,50,'wood'),new Block(700,GROUND_Y-25,20,50,'wood'),new Block(675,GROUND_Y-60,70,20,'wood'),new Block(800,GROUND_Y-25,20,50,'glass'),new Block(850,GROUND_Y-25,20,50,'glass'),new Block(825,GROUND_Y-60,70,20,'glass'));pigs.push(new Pig(675,GROUND_Y-20,'medium'),new Pig(825,GROUND_Y-20,'small'));}});
+L.push({name:"Камень",birds:['red','yellow','big','red','red'],s:()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(700,GROUND_Y-25,20,50,'stone'),new Block(780,GROUND_Y-25,20,50,'stone'),new Block(740,GROUND_Y-60,100,20,'stone'),new Block(740,GROUND_Y-80,40,20,'wood'),new Block(700,GROUND_Y-100,20,20,'wood'),new Block(780,GROUND_Y-100,20,20,'wood'),new Block(740,GROUND_Y-120,100,20,'wood'));pigs.push(new Pig(740,GROUND_Y-20,'big'),new Pig(740,GROUND_Y-75,'small'));}});
+L.push({name:"Пирамида",birds:['black','yellow','red','red','red'],s:()=>{blocks.length=0;pigs.length=0;for(let r=0;r<4;r++)for(let c=0;c<4-r;c++){blocks.push(new Block(720+c*45+r*22.5,GROUND_Y-20-r*35,40,30,r<2?'stone':'wood'));}pigs.push(new Pig(740,GROUND_Y-20,'medium'),new Pig(780,GROUND_Y-20,'small'),new Pig(760,GROUND_Y-90,'small'));}});
+L.push({name:"Замок",birds:['black','yellow','blue','big','red','red'],s:()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(620,GROUND_Y-30,20,60,'stone'),new Block(660,GROUND_Y-30,20,60,'stone'),new Block(640,GROUND_Y-70,60,20,'stone'),new Block(820,GROUND_Y-30,20,60,'stone'),new Block(860,GROUND_Y-30,20,60,'stone'),new Block(840,GROUND_Y-70,60,20,'stone'),new Block(730,GROUND_Y-70,100,20,'wood'),new Block(730,GROUND_Y-90,40,20,'wood'),new Block(730,GROUND_Y-110,120,20,'wood'),new Block(730,GROUND_Y-130,30,20,'glass'));pigs.push(new Pig(640,GROUND_Y-20,'medium'),new Pig(840,GROUND_Y-20,'medium'),new Pig(730,GROUND_Y-85,'small'),new Pig(730,GROUND_Y-120,'small'));}});
+L.push({name:"Мост",birds:['red','yellow','red','red','red'],s:()=>{blocks.length=0;pigs.length=0;for(let i=0;i<5;i++)blocks.push(new Block(600+i*30,GROUND_Y-20,30,40,'wood'));blocks.push(new Block(750,GROUND_Y-20,20,40,'wood'));blocks.push(new Block(850,GROUND_Y-20,20,40,'wood'));blocks.push(new Block(800,GROUND_Y-45,120,10,'wood'));pigs.push(new Pig(650,GROUND_Y-15,'medium'),new Pig(800,GROUND_Y-15,'medium'),new Pig(800,GROUND_Y-35,'small'));}});
+L.push({name:"Башни",birds:['red','black','yellow','big','red'],s:()=>{blocks.length=0;pigs.length=0;for(let t=0;t<3;t++){let bx=650+t*100;blocks.push(new Block(bx,GROUND_Y-25,20,50,'stone'),new Block(bx+40,GROUND_Y-25,20,50,'stone'),new Block(bx+20,GROUND_Y-55,60,20,'wood'));blocks.push(new Block(bx+20,GROUND_Y-75,20,20,'glass'));}pigs.push(new Pig(670,GROUND_Y-15,'small'),new Pig(770,GROUND_Y-15,'small'),new Pig(870,GROUND_Y-15,'small'));}});
+L.push({name:"Крепость",birds:['black','yellow','big','red','red','red'],s:()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(650,GROUND_Y-25,20,50,'stone'),new Block(850,GROUND_Y-25,20,50,'stone'),new Block(750,GROUND_Y-60,220,20,'stone'));blocks.push(new Block(700,GROUND_Y-80,20,40,'wood'),new Block(800,GROUND_Y-80,20,40,'wood'),new Block(750,GROUND_Y-100,120,20,'wood'));blocks.push(new Block(750,GROUND_Y-115,30,15,'glass'));pigs.push(new Pig(700,GROUND_Y-15,'medium'),new Pig(800,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-75,'small'));}});
+L.push({name:"Лабиринт",birds:['yellow','yellow','red','red','black','red'],s:()=>{blocks.length=0;pigs.length=0;for(let r=0;r<5;r++)for(let c=0;c<5;c++){if((r+c)%2===0)blocks.push(new Block(700+c*35,GROUND_Y-20-r*35,35,35,'wood'));}pigs.push(new Pig(717,GROUND_Y-15,'small'),new Pig(787,GROUND_Y-15,'small'),new Pig(752,GROUND_Y-50,'medium'));}});
+L.push({name:"Двойная защита",birds:['black','big','yellow','yellow','red','red'],s:()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(650,GROUND_Y-25,20,50,'stone'),new Block(750,GROUND_Y-25,20,50,'stone'),new Block(700,GROUND_Y-60,120,20,'stone'));blocks.push(new Block(650,GROUND_Y-60,20,20,'glass'),new Block(750,GROUND_Y-60,20,20,'glass'));blocks.push(new Block(850,GROUND_Y-25,20,50,'wood'),new Block(900,GROUND_Y-25,20,50,'wood'),new Block(875,GROUND_Y-60,70,20,'wood'));pigs.push(new Pig(700,GROUND_Y-15,'big'),new Pig(875,GROUND_Y-15,'medium'));}});
+L.push({name:"Босс",birds:['black','black','yellow','big','big','red','red'],s:()=>{blocks.length=0;pigs.length=0;for(let i=0;i<4;i++)blocks.push(new Block(700+i*25,GROUND_Y-25,25,50,'stone'));blocks.push(new Block(762,GROUND_Y-60,125,20,'stone'));blocks.push(new Block(725,GROUND_Y-80,20,40,'wood'),new Block(780,GROUND_Y-80,20,40,'wood'));blocks.push(new Block(752,GROUND_Y-100,75,15,'glass'));pigs.push(new Pig(750,GROUND_Y-15,'boss'),new Pig(750,GROUND_Y-75,'medium'));}});
+L.push({name:"Небоскрёб",birds:['red','black','yellow','big','red','red','red'],s:()=>{blocks.length=0;pigs.length=0;for(let i=0;i<8;i++){blocks.push(new Block(750,GROUND_Y-20-i*45,40,45,'stone'));}pigs.push(new Pig(750,GROUND_Y-15,'small'),new Pig(750,GROUND_Y-60,'small'),new Pig(750,GROUND_Y-105,'medium'),new Pig(750,GROUND_Y-150,'big'));}});
+L.push({name:"Цитадель",birds:['black','yellow','big','big','red','red','red','yellow'],s:()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(600,GROUND_Y-25,20,50,'stone'),new Block(900,GROUND_Y-25,20,50,'stone'));blocks.push(new Block(650,GROUND_Y-25,20,50,'stone'),new Block(850,GROUND_Y-25,20,50,'stone'));blocks.push(new Block(750,GROUND_Y-60,320,20,'stone'));blocks.push(new Block(650,GROUND_Y-80,20,40,'wood'),new Block(750,GROUND_Y-80,20,40,'wood'),new Block(850,GROUND_Y-80,20,40,'wood'));blocks.push(new Block(750,GROUND_Y-100,220,20,'wood'));pigs.push(new Pig(650,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-15,'big'),new Pig(850,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-75,'small'));}});
+L.push({name:"Ледяной дворец",birds:['black','black','yellow','yellow','big','big','red'],s:()=>{blocks.length=0;pigs.length=0;for(let r=0;r<5;r++)for(let c=0;c<3;c++){let bx=680+c*50,by=GROUND_Y-25-r*40;blocks.push(new Block(bx,by,40,35,'glass'));}blocks.push(new Block(680,GROUND_Y-220,150,15,'ice'),new Block(755,GROUND_Y-235,20,20,'glass'));pigs.push(new Pig(705,GROUND_Y-15,'medium'),new Pig(755,GROUND_Y-15,'big'),new Pig(755,GROUND_Y-60,'medium'));}});
+L.push({name:"Финальный Босс",birds:['black','black','yellow','yellow','big','big','big','red','red','red'],s:()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(600,GROUND_Y-25,20,50,'stone'),new Block(900,GROUND_Y-25,20,50,'stone'));blocks.push(new Block(650,GROUND_Y-25,20,50,'stone'),new Block(850,GROUND_Y-25,20,50,'stone'));blocks.push(new Block(750,GROUND_Y-60,320,20,'stone'));blocks.push(new Block(700,GROUND_Y-80,20,40,'wood'),new Block(800,GROUND_Y-80,20,40,'wood'),new Block(750,GROUND_Y-100,120,20,'wood'));for(let i=0;i<4;i++)blocks.push(new Block(750,GROUND_Y-120-i*45,30,40,'stone'));blocks.push(new Block(750,GROUND_Y-300,50,15,'glass'));pigs.push(new Pig(750,GROUND_Y-15,'boss'),new Pig(700,GROUND_Y-75,'medium'),new Pig(800,GROUND_Y-75,'medium'),new Pig(750,GROUND_Y-120,'big'));}});
+
+function addL(name,birds,setup){L.push({name,birds,s:setup});}
+addL("Часовня",['red','red','yellow','big','red'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(700,GROUND_Y-25,20,50,'wood'),new Block(760,GROUND_Y-25,20,50,'wood'),new Block(730,GROUND_Y-60,80,20,'wood'),new Block(730,GROUND_Y-80,20,20,'wood'),new Block(730,GROUND_Y-95,40,10,'glass'));pigs.push(new Pig(730,GROUND_Y-20,'medium'),new Pig(730,GROUND_Y-55,'small'));});
+addL("Бункер",['black','red','red','yellow','red'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(680,GROUND_Y-25,20,50,'stone'),new Block(760,GROUND_Y-25,20,50,'stone'),new Block(720,GROUND_Y-60,100,20,'stone'),new Block(720,GROUND_Y-80,30,20,'stone'));pigs.push(new Pig(720,GROUND_Y-15,'medium'),new Pig(720,GROUND_Y-75,'small'));});
+addL("Арка",['red','yellow','red','red','big'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<6;i++){let x=680+i*25;blocks.push(new Block(x,GROUND_Y-25,25,50,i<2||i>3?'stone':'wood'));}blocks.push(new Block(717,GROUND_Y-25,20,50,'wood'),new Block(742,GROUND_Y-25,20,50,'wood'));blocks.push(new Block(717,GROUND_Y-60,100,15,'wood'));pigs.push(new Pig(717,GROUND_Y-15,'small'),new Pig(742,GROUND_Y-15,'small'),new Pig(730,GROUND_Y-55,'medium'));});
+addL("Маяк",['yellow','red','big','red','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<6;i++){blocks.push(new Block(750,GROUND_Y-20-i*40,40,40,i%2===0?'stone':'wood'));}pigs.push(new Pig(750,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-55,'medium'),new Pig(750,GROUND_Y-115,'big'));});
+addL("Ферма",['red','red','red','yellow','black','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<3;i++){let x=650+i*80;blocks.push(new Block(x,GROUND_Y-25,20,50,'wood'),new Block(x+40,GROUND_Y-25,20,50,'wood'),new Block(x+20,GROUND_Y-55,60,15,'wood'));}pigs.push(new Pig(670,GROUND_Y-15,'small'),new Pig(750,GROUND_Y-15,'medium'),new Pig(830,GROUND_Y-15,'small'));});
+addL("Ворота",['black','yellow','big','red','red'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(680,GROUND_Y-35,20,70,'stone'),new Block(800,GROUND_Y-35,20,70,'stone'),new Block(740,GROUND_Y-75,140,20,'stone'),new Block(740,GROUND_Y-90,30,15,'wood'));pigs.push(new Pig(740,GROUND_Y-15,'medium'),new Pig(740,GROUND_Y-85,'small'));});
+addL("Склад",['red','red','black','big','yellow','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<4;i++)for(let j=0;j<3;j++){blocks.push(new Block(680+i*40,GROUND_Y-20-j*35,40,30,'wood'));}pigs.push(new Pig(700,GROUND_Y-15,'small'),new Pig(780,GROUND_Y-15,'medium'),new Pig(740,GROUND_Y-50,'small'));});
+addL("Дамба",['yellow','red','red','red','big'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<8;i++)blocks.push(new Block(650+i*25,GROUND_Y-20,25,40,'stone'));blocks.push(new Block(700,GROUND_Y-25,150,15,'wood'));pigs.push(new Pig(700,GROUND_Y-15,'small'),new Pig(750,GROUND_Y-15,'medium'));});
+addL("Мост-2",['black','red','yellow','red','red','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<10;i++)blocks.push(new Block(600+i*25,GROUND_Y-20,25,40,'wood'));blocks.push(new Block(650,GROUND_Y-20,150,10,'wood'));blocks.push(new Block(700,GROUND_Y-40,20,20,'glass'));pigs.push(new Pig(625,GROUND_Y-15,'small'),new Pig(700,GROUND_Y-15,'medium'),new Pig(775,GROUND_Y-15,'small'),new Pig(700,GROUND_Y-55,'small'));});
+addL("Башня",['red','big','yellow','red','black','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<10;i++){blocks.push(new Block(750,GROUND_Y-20-i*40,40,40,i<4?'stone':'wood'));if(i===3||i===6)blocks.push(new Block(750,GROUND_Y-20-i*40-25,60,10,'glass'));}pigs.push(new Pig(750,GROUND_Y-15,'big'),new Pig(750,GROUND_Y-55,'medium'),new Pig(750,GROUND_Y-135,'small'));});
+addL("Ветряк",['red','yellow','red','black','red','big'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<6;i++)blocks.push(new Block(730,GROUND_Y-20-i*40,30,40,'stone'));blocks.push(new Block(730,GROUND_Y-260,200,15,'wood'));blocks.push(new Block(680,GROUND_Y-280,20,20,'glass'),new Block(780,GROUND_Y-280,20,20,'glass'));pigs.push(new Pig(730,GROUND_Y-15,'medium'),new Pig(730,GROUND_Y-60,'medium'),new Pig(730,GROUND_Y-275,'big'));});
+addL("Порт",['black','yellow','yellow','red','red','big','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<5;i++)blocks.push(new Block(650+i*30,GROUND_Y-25,30,50,'wood'));blocks.push(new Block(650,GROUND_Y-25,300,15,'wood'));for(let i=0;i<3;i++)blocks.push(new Block(680+i*100,GROUND_Y-45,20,20,'glass'));pigs.push(new Pig(680,GROUND_Y-15,'medium'),new Pig(780,GROUND_Y-15,'medium'),new Pig(880,GROUND_Y-15,'small'));});
+addL("Шахта",['red','black','red','yellow','big','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<8;i++)blocks.push(new Block(680+i*25,GROUND_Y-25,25,50,'stone'));for(let i=0;i<4;i++)blocks.push(new Block(700+i*50,GROUND_Y-55,30,10,'wood'));pigs.push(new Pig(705,GROUND_Y-15,'medium'),new Pig(755,GROUND_Y-15,'medium'),new Pig(805,GROUND_Y-15,'small'));});
+addL("Крепость-2",['black','black','big','yellow','red','red','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<3;i++){let x=650+i*80;blocks.push(new Block(x,GROUND_Y-30,20,60,'stone'),new Block(x+50,GROUND_Y-30,20,60,'stone'),new Block(x+25,GROUND_Y-65,70,15,'stone'));blocks.push(new Block(x+25,GROUND_Y-80,20,15,'glass'));}pigs.push(new Pig(675,GROUND_Y-15,'medium'),new Pig(755,GROUND_Y-15,'big'),new Pig(835,GROUND_Y-15,'medium'));});
+addL("Тюрьма",['yellow','red','red','big','black','yellow','red'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(700,GROUND_Y-25,20,50,'stone'),new Block(780,GROUND_Y-25,20,50,'stone'),new Block(740,GROUND_Y-60,100,20,'stone'));blocks.push(new Block(740,GROUND_Y-80,20,20,'glass'),new Block(720,GROUND_Y-80,20,20,'glass'),new Block(760,GROUND_Y-80,20,20,'glass'));pigs.push(new Pig(740,GROUND_Y-15,'big'),new Pig(740,GROUND_Y-75,'medium'));});
+addL("Арена",['black','yellow','big','big','red','red','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<6;i++){blocks.push(new Block(700+i*25,GROUND_Y-25,25,50,'stone'));}blocks.push(new Block(725,GROUND_Y-60,125,15,'stone'));for(let i=0;i<3;i++)blocks.push(new Block(720+i*30,GROUND_Y-80,20,20,'wood'));pigs.push(new Pig(725,GROUND_Y-15,'big'),new Pig(770,GROUND_Y-15,'medium'),new Pig(745,GROUND_Y-75,'small'));});
+addL("Парусник",['red','black','yellow','big','red','yellow','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<6;i++)blocks.push(new Block(680+i*25,GROUND_Y-25,25,50,'wood'));blocks.push(new Block(680,GROUND_Y-25,150,15,'wood'));blocks.push(new Block(750,GROUND_Y-60,20,20,'glass'),new Block(750,GROUND_Y-100,20,30,'glass'),new Block(750,GROUND_Y-120,20,15,'wood'));pigs.push(new Pig(710,GROUND_Y-15,'medium'),new Pig(790,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-75,'small'));});
+addL("Храм",['black','red','yellow','big','red','red','black'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<3;i++){let x=700+i*50;blocks.push(new Block(x,GROUND_Y-25,20,50,'stone'),new Block(x+30,GROUND_Y-25,20,50,'stone'),new Block(x+15,GROUND_Y-55,50,15,'stone'));}blocks.push(new Block(735,GROUND_Y-70,50,15,'stone'));blocks.push(new Block(735,GROUND_Y-85,20,15,'glass'));pigs.push(new Pig(715,GROUND_Y-15,'medium'),new Pig(765,GROUND_Y-15,'medium'),new Pig(735,GROUND_Y-80,'big'));});
+addL("Обсерватория",['yellow','red','big','black','red','red','yellow'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<4;i++)blocks.push(new Block(740,GROUND_Y-25-i*45,40,45,i<2?'stone':'wood'));blocks.push(new Block(740,GROUND_Y-205,60,15,'glass'));blocks.push(new Block(740,GROUND_Y-220,20,15,'wood'));pigs.push(new Pig(740,GROUND_Y-15,'big'),new Pig(740,GROUND_Y-60,'medium'),new Pig(740,GROUND_Y-130,'medium'));});
+addL("Фабрика",['black','big','yellow','red','red','yellow','red','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<4;i++){let x=680+i*60;blocks.push(new Block(x,GROUND_Y-25,20,50,'stone'),new Block(x+40,GROUND_Y-25,20,50,'stone'),new Block(x+20,GROUND_Y-55,60,15,'wood'));blocks.push(new Block(x+20,GROUND_Y-70,15,15,'glass'));}pigs.push(new Pig(700,GROUND_Y-15,'medium'),new Pig(760,GROUND_Y-15,'medium'),new Pig(820,GROUND_Y-15,'big'),new Pig(880,GROUND_Y-15,'small'));});
+addL("Тюрьма-2",['black','yellow','big','red','red','black','red'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(680,GROUND_Y-25,20,50,'stone'),new Block(820,GROUND_Y-25,20,50,'stone'),new Block(750,GROUND_Y-60,160,20,'stone'));blocks.push(new Block(700,GROUND_Y-80,20,20,'glass'),new Block(750,GROUND_Y-80,20,20,'glass'),new Block(800,GROUND_Y-80,20,20,'glass'));blocks.push(new Block(750,GROUND_Y-95,100,10,'wood'));pigs.push(new Pig(725,GROUND_Y-15,'medium'),new Pig(775,GROUND_Y-15,'big'),new Pig(750,GROUND_Y-75,'medium'));});
+addL("Башня-3",['red','black','yellow','big','big','red','red','yellow'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<12;i++){blocks.push(new Block(750,GROUND_Y-20-i*40,35,40,i<5?'stone':i<8?'wood':'glass'));if(i%3===0)blocks.push(new Block(730,GROUND_Y-20-i*40,40,10,'wood'));}pigs.push(new Pig(750,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-95,'big'),new Pig(750,GROUND_Y-175,'medium'),new Pig(750,GROUND_Y-255,'small'));});
+addL("Крепость-3",['black','black','yellow','yellow','big','big','red','red','red'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(650,GROUND_Y-25,20,50,'stone'),new Block(850,GROUND_Y-25,20,50,'stone'),new Block(750,GROUND_Y-60,220,20,'stone'));blocks.push(new Block(680,GROUND_Y-80,20,40,'stone'),new Block(820,GROUND_Y-80,20,40,'stone'),new Block(750,GROUND_Y-100,160,20,'wood'));blocks.push(new Block(750,GROUND_Y-115,30,15,'glass'),new Block(720,GROUND_Y-115,20,15,'glass'),new Block(780,GROUND_Y-115,20,15,'glass'));pigs.push(new Pig(700,GROUND_Y-15,'medium'),new Pig(800,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-75,'big'),new Pig(750,GROUND_Y-130,'small'));});
+addL("Мост-3",['yellow','red','black','big','yellow','red','red','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<12;i++)blocks.push(new Block(600+i*25,GROUND_Y-20,25,40,'wood'));blocks.push(new Block(600,GROUND_Y-20,300,10,'wood'));for(let i=0;i<4;i++)blocks.push(new Block(650+i*50,GROUND_Y-40,20,15,'glass'));pigs.push(new Pig(625,GROUND_Y-15,'small'),new Pig(725,GROUND_Y-15,'medium'),new Pig(825,GROUND_Y-15,'small'),new Pig(700,GROUND_Y-55,'big'));});
+addL("Финал-1",['black','black','yellow','yellow','big','big','red','red','red','yellow'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<5;i++){let x=650+i*60;for(let j=0;j<3;j++){blocks.push(new Block(x,GROUND_Y-20-j*35,25,35,j===0?'stone':j===1?'wood':'glass'));}pigs.push(new Pig(x+12,GROUND_Y-15,'medium'));}blocks.push(new Block(750,GROUND_Y-130,300,15,'stone'));});
+addL("Казарма",['red','black','yellow','big','red','red','black','yellow'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<4;i++){let x=650+i*70;blocks.push(new Block(x,GROUND_Y-30,20,60,'stone'),new Block(x+50,GROUND_Y-30,20,60,'stone'),new Block(x+25,GROUND_Y-65,70,15,'wood'));blocks.push(new Block(x+25,GROUND_Y-80,20,15,'glass'));}pigs.push(new Pig(675,GROUND_Y-15,'medium'),new Pig(745,GROUND_Y-15,'big'),new Pig(815,GROUND_Y-15,'medium'),new Pig(885,GROUND_Y-15,'small'));});
+addL("Тронный зал",['black','big','yellow','red','red','black','yellow','big'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(680,GROUND_Y-30,20,60,'stone'),new Block(820,GROUND_Y-30,20,60,'stone'),new Block(750,GROUND_Y-70,160,20,'stone'));blocks.push(new Block(750,GROUND_Y-90,40,20,'wood'),new Block(730,GROUND_Y-100,20,20,'glass'),new Block(770,GROUND_Y-100,20,20,'glass'));blocks.push(new Block(750,GROUND_Y-115,60,15,'wood'));pigs.push(new Pig(750,GROUND_Y-15,'boss'),new Pig(730,GROUND_Y-85,'medium'),new Pig(770,GROUND_Y-85,'medium'));});
+addL("Вулкан",['red','yellow','black','big','red','red','yellow','black'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<7;i++){let w=140-i*15;blocks.push(new Block(750,GROUND_Y-20-i*35,w,30,i<3?'stone':'wood'));}pigs.push(new Pig(750,GROUND_Y-15,'big'),new Pig(750,GROUND_Y-55,'medium'),new Pig(750,GROUND_Y-95,'medium'),new Pig(750,GROUND_Y-135,'small'));});
+addL("Библиотека",['yellow','red','red','big','black','yellow','red','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<3;i++){for(let j=0;j<4;j++){blocks.push(new Block(680+i*80,GROUND_Y-20-j*35,30,30,'wood'));}}blocks.push(new Block(720,GROUND_Y-160,80,15,'wood'));pigs.push(new Pig(700,GROUND_Y-15,'small'),new Pig(780,GROUND_Y-15,'small'),new Pig(720,GROUND_Y-50,'medium'),new Pig(720,GROUND_Y-175,'big'));});
+addL("Бункер-2",['black','black','yellow','big','big','red','red','yellow','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<6;i++)blocks.push(new Block(680+i*20,GROUND_Y-30,20,60,'stone'));blocks.push(new Block(700,GROUND_Y-70,200,20,'stone'));for(let i=0;i<3;i++)blocks.push(new Block(710+i*40,GROUND_Y-90,20,20,'stone'));pigs.push(new Pig(700,GROUND_Y-15,'medium'),new Pig(760,GROUND_Y-15,'big'),new Pig(820,GROUND_Y-15,'medium'),new Pig(760,GROUND_Y-85,'small'));});
+addL("Пирамида-2",['red','yellow','red','black','big','yellow','red','red','black'],()=>{blocks.length=0;pigs.length=0;for(let r=0;r<6;r++)for(let c=0;c<6-r;c++){let w=45,bt=r<3?'stone':r<5?'wood':'glass';blocks.push(new Block(680+c*w+r*w/2,GROUND_Y-20-r*35,w,30,bt));}pigs.push(new Pig(725,GROUND_Y-35,'big'));for(let r=2;r<5;r++)pigs.push(new Pig(705+(r-2)*40,GROUND_Y-20-r*35,'medium'));});
+addL("Остров",['yellow','red','black','big','red','yellow','red','black','big'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<5;i++){let x=650+i*70;blocks.push(new Block(x,GROUND_Y-30,20,60,'stone'),new Block(x+50,GROUND_Y-30,20,60,'stone'),new Block(x+25,GROUND_Y-65,70,15,'wood'),new Block(x+25,GROUND_Y-80,20,15,'glass'));}pigs.push(new Pig(675,GROUND_Y-15,'medium'),new Pig(745,GROUND_Y-15,'big'),new Pig(815,GROUND_Y-15,'medium'),new Pig(885,GROUND_Y-15,'medium'),new Pig(760,GROUND_Y-75,'small'));});
+addL("Замок-2",['black','yellow','big','red','red','black','yellow','big','red','red'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(620,GROUND_Y-30,20,60,'stone'),new Block(880,GROUND_Y-30,20,60,'stone'),new Block(750,GROUND_Y-70,280,20,'stone'));blocks.push(new Block(650,GROUND_Y-90,20,40,'stone'),new Block(850,GROUND_Y-90,20,40,'stone'),new Block(750,GROUND_Y-110,220,20,'wood'));for(let i=0;i<4;i++)blocks.push(new Block(680+i*45,GROUND_Y-130,25,20,'glass'));pigs.push(new Pig(660,GROUND_Y-15,'medium'),new Pig(840,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-85,'big'),new Pig(750,GROUND_Y-125,'small'));});
+addL("Катакомбы",['red','black','yellow','big','yellow','red','red','black','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<3;i++){for(let j=0;j<3;j++){let x=680+i*70,y=GROUND_Y-20-j*40;blocks.push(new Block(x,y,25,35,'stone'),new Block(x+25,y,25,35,'wood'));}}pigs.push(new Pig(692,GROUND_Y-15,'small'),new Pig(762,GROUND_Y-15,'medium'),new Pig(832,GROUND_Y-15,'big'),new Pig(762,GROUND_Y-55,'medium'),new Pig(762,GROUND_Y-95,'small'));});
+addL("Финал-2",['black','black','yellow','yellow','big','big','big','red','red','red','yellow','yellow'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<4;i++){let x=650+i*75;for(let j=0;j<4;j++){blocks.push(new Block(x+10,GROUND_Y-20-j*40,30,35,j<2?'stone':'wood'));blocks.push(new Block(x+35,GROUND_Y-20-j*40,30,35,j<2?'stone':'wood'));}}blocks.push(new Block(750,GROUND_Y-180,300,15,'stone'));pigs.push(new Pig(665,GROUND_Y-15,'big'),new Pig(815,GROUND_Y-15,'big'),new Pig(750,GROUND_Y-50,'medium'),new Pig(750,GROUND_Y-195,'boss'));});
+addL("Драконий зуб",['red','black','yellow','big','red','black','yellow','big','red','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<8;i++){let h=50-i*4;blocks.push(new Block(700+i*15,GROUND_Y-h/2,15,h,'stone'));}blocks.push(new Block(740,GROUND_Y-25,100,15,'wood'));pigs.push(new Pig(720,GROUND_Y-15,'medium'),new Pig(770,GROUND_Y-15,'big'),new Pig(745,GROUND_Y-40,'small'));});
+addL("Колонны",['yellow','red','red','black','big','yellow','red','red','black','yellow'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<5;i++){let x=650+i*70;blocks.push(new Block(x,GROUND_Y-40,15,80,'stone'),new Block(x+50,GROUND_Y-40,15,80,'stone'),new Block(x+25,GROUND_Y-85,70,10,'stone'),new Block(x+25,GROUND_Y-95,20,10,'glass'));}pigs.push(new Pig(675,GROUND_Y-15,'medium'),new Pig(745,GROUND_Y-15,'big'),new Pig(815,GROUND_Y-15,'medium'),new Pig(745,GROUND_Y-100,'small'));});
+addL("Цитадель-2",['black','black','yellow','yellow','big','big','big','red','red','red','yellow'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(600,GROUND_Y-30,20,60,'stone'),new Block(900,GROUND_Y-30,20,60,'stone'),new Block(750,GROUND_Y-70,320,20,'stone'));for(let i=0;i<3;i++){blocks.push(new Block(650+i*50,GROUND_Y-90,20,40,'stone'),new Block(850-i*50,GROUND_Y-90,20,40,'stone'));}blocks.push(new Block(750,GROUND_Y-110,220,20,'wood'));blocks.push(new Block(750,GROUND_Y-125,30,15,'glass'));pigs.push(new Pig(675,GROUND_Y-15,'medium'),new Pig(825,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-85,'big'),new Pig(750,GROUND_Y-140,'small'));});
+addL("Мельница",['red','yellow','black','big','red','yellow','big','red','black','yellow','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<7;i++)blocks.push(new Block(740,GROUND_Y-20-i*40,30,40,i<3?'stone':i<5?'wood':'glass'));blocks.push(new Block(740,GROUND_Y-300,80,15,'wood'));blocks.push(new Block(710,GROUND_Y-315,20,20,'glass'),new Block(770,GROUND_Y-315,20,20,'glass'));pigs.push(new Pig(740,GROUND_Y-15,'big'),new Pig(740,GROUND_Y-55,'medium'),new Pig(740,GROUND_Y-135,'medium'),new Pig(740,GROUND_Y-310,'small'));});
+addL("Дворец",['black','yellow','big','red','red','black','yellow','big','big','red','red','yellow'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<5;i++){let x=650+i*60;for(let j=0;j<3;j++){blocks.push(new Block(x,GROUND_Y-20-j*35,20,35,j===0?'stone':'wood'),new Block(x+40,GROUND_Y-20-j*35,20,35,j===0?'stone':'wood'));if(j===0)pigs.push(new Pig(x+20,GROUND_Y-15,'medium'));}blocks.push(new Block(x+20,GROUND_Y-125,60,10,'glass'));}pigs.push(new Pig(750,GROUND_Y-140,'big'));});
+addL("Вавилон",['red','black','yellow','big','red','yellow','black','big','red','yellow','black','red'],()=>{blocks.length=0;pigs.length=0;for(let r=0;r<7;r++){let w=200-r*20,cols=(w-20)/30+1;for(let c=0;c<cols;c++){blocks.push(new Block(650+r*10+c*30,GROUND_Y-20-r*30,30,30,'stone'));}if(r%2===0)pigs.push(new Pig(650+r*10+(cols-1)*15,GROUND_Y-15,'medium'));}pigs.push(new Pig(750,GROUND_Y-230,'boss'));});
+addL("Крепость-4",['black','black','yellow','yellow','big','big','red','red','red','black','yellow','big'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<6;i++){let x=650+i*55;for(let j=0;j<3;j++){blocks.push(new Block(x+5,GROUND_Y-20-j*35,20,35,j<2?'stone':'wood'),new Block(x+30,GROUND_Y-20-j*35,20,35,j<2?'stone':'wood'));}}blocks.push(new Block(750,GROUND_Y-130,200,15,'stone'));pigs.push(new Pig(672,GROUND_Y-15,'medium'),new Pig(727,GROUND_Y-15,'big'),new Pig(782,GROUND_Y-15,'medium'),new Pig(837,GROUND_Y-15,'medium'),new Pig(750,GROUND_Y-145,'boss'));});
+addL("Оазис",['yellow','red','black','big','yellow','red','big','yellow','black','red','yellow','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<4;i++){let x=650+i*80;blocks.push(new Block(x,GROUND_Y-30,15,60,'glass'),new Block(x+45,GROUND_Y-30,15,60,'glass'),new Block(x+22,GROUND_Y-65,60,10,'glass'),new Block(x+22,GROUND_Y-75,15,10,'wood'));}pigs.push(new Pig(672,GROUND_Y-15,'small'),new Pig(752,GROUND_Y-15,'medium'),new Pig(832,GROUND_Y-15,'small'),new Pig(752,GROUND_Y-80,'big'));});
+addL("Замок-3",['black','yellow','big','red','red','black','yellow','big','big','red','red','yellow','red'],()=>{blocks.length=0;pigs.length=0;blocks.push(new Block(600,GROUND_Y-30,20,60,'stone'),new Block(900,GROUND_Y-30,20,60,'stone'));blocks.push(new Block(650,GROUND_Y-30,20,60,'stone'),new Block(850,GROUND_Y-30,20,60,'stone'));blocks.push(new Block(750,GROUND_Y-70,220,20,'stone'));for(let i=0;i<3;i++){blocks.push(new Block(680+i*50,GROUND_Y-90,20,40,'stone'),new Block(820-i*50,GROUND_Y-90,20,40,'stone'));}blocks.push(new Block(750,GROUND_Y-110,160,20,'wood'));pigs.push(new Pig(665,GROUND_Y-15,'big'),new Pig(835,GROUND_Y-15,'big'),new Pig(750,GROUND_Y-85,'medium'),new Pig(750,GROUND_Y-125,'boss'));});
+addL("Финал-3",['black','black','yellow','yellow','big','big','big','red','red','red','yellow','yellow','black','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<5;i++){let x=650+i*65;for(let j=0;j<4;j++){blocks.push(new Block(x,GROUND_Y-20-j*35,20,35,j<2?'stone':'wood'),new Block(x+45,GROUND_Y-20-j*35,20,35,j<2?'stone':'wood'));}pigs.push(new Pig(x+22,GROUND_Y-15,'medium'));}blocks.push(new Block(750,GROUND_Y-160,300,15,'stone'));pigs.push(new Pig(750,GROUND_Y-175,'boss'));});
+addL("Небесный замок",['red','black','yellow','big','red','yellow','black','big','yellow','big','red','yellow','red','black'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<3;i++){let x=650+i*100;for(let j=0;j<5;j++){blocks.push(new Block(x,GROUND_Y-20-j*35,20,35,j<3?'stone':'wood'),new Block(x+60,GROUND_Y-20-j*35,20,35,j<3?'stone':'wood'));if(j===0)pigs.push(new Pig(x+30,GROUND_Y-15,'big'));}blocks.push(new Block(x+30,GROUND_Y-195,80,15,'stone'));}pigs.push(new Pig(750,GROUND_Y-210,'boss'));});
+addL("Лабиринт-3",['black','yellow','big','red','red','black','yellow','big','yellow','red','red','black','big','yellow'],()=>{blocks.length=0;pigs.length=0;for(let r=0;r<8;r++)for(let c=0;c<8;c++){if((r*3+c*2)%5<2)blocks.push(new Block(600+c*30,GROUND_Y-20-r*30,30,30,r<4?'stone':'wood'));}for(let i=0;i<6;i++)pigs.push(new Pig(615+i*30,GROUND_Y-15,i%2===0?'medium':'small'));pigs.push(new Pig(720,GROUND_Y-60,'big'));});
+addL("Великая стена",['black','black','yellow','yellow','big','big','big','red','red','red','yellow','yellow','black','big'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<15;i++)blocks.push(new Block(550+i*20,GROUND_Y-30,20,60,'stone'));for(let i=0;i<7;i++)blocks.push(new Block(560+i*40,GROUND_Y-30,20,60,'stone'));for(let i=0;i<3;i++)pigs.push(new Pig(570+i*50,GROUND_Y-15,'medium'),new Pig(620+i*50,GROUND_Y-15,'big'));});
+addL("Титан",['red','black','yellow','big','yellow','red','black','big','yellow','big','red','yellow','black','big','yellow','red'],()=>{blocks.length=0;pigs.length=0;for(let r=0;r<6;r++)for(let c=0;c<6-r;c++){blocks.push(new Block(650+c*40+r*20,GROUND_Y-20-r*40,40,40,r<3?'stone':r<5?'wood':'glass'));}for(let i=0;i<5;i++)pigs.push(new Pig(670+i*40,GROUND_Y-15,i<2?'big':'medium'));pigs.push(new Pig(750,GROUND_Y-60,'boss'));});
+addL("Абсолютный финал",['black','black','yellow','yellow','big','big','big','big','red','red','red','red','yellow','yellow','black','black','red'],()=>{blocks.length=0;pigs.length=0;for(let i=0;i<6;i++){let x=650+i*60;for(let j=0;j<5;j++){blocks.push(new Block(x,GROUND_Y-20-j*35,20,35,j<3?'stone':'wood'),new Block(x+40,GROUND_Y-20-j*35,20,35,j<3?'stone':'wood'));}}for(let i=0;i<6;i++)pigs.push(new Pig(660+i*60,GROUND_Y-15,'medium'));pigs.push(new Pig(750,GROUND_Y-50,'big'),new Pig(750,GROUND_Y-100,'big'),new Pig(750,GROUND_Y-190,'boss'));});
+
+function loadLevel(i){
+  if(i>=L.length)i=L.length-1;currentLevel=i;score=0;gameOver=false;settleTimer=0;
+  blocks=[];pigs=[];particles=[];trail=[];birdLaunched=false;dragging=false;
+  birdQueue=[...L[i].birds];L[i].s();loadNextBird();updateUI();hideMsg();
+}
+function loadNextBird(){if(birdQueue.length===0){currentBird=null;return;}currentBird=new Bird(SLING.x,SLING.y,birdQueue.shift());birdLaunched=false;updateUI();}
+function updateUI(){document.getElementById('scoreDisplay').textContent=`⭐ ${score}`;document.getElementById('birdsDisplay').textContent=`🐦 ${birdQueue.length+(currentBird&&!birdLaunched?1:0)}`;document.getElementById('levelDisplay').textContent=`📋 ${currentLevel+1}/${L.length} - ${L[currentLevel].name}`;}
+function showMsg(t){document.getElementById('messageText').innerHTML=t;document.getElementById('message').style.display='block';}
+function hideMsg(){document.getElementById('message').style.display='none';}
+window.restartGame=()=>loadLevel(currentLevel);
+
+function checkCollisions(){
+  if(currentBird&&currentBird.active){
+    blocks.forEach(b=>{if(!b.active)return;if(circleRect(currentBird,b)){resolveCircleRect(currentBird,b);b.health-=20*currentBird.mass;spawn((currentBird.x+b.x)/2,(currentBird.y+b.y)/2,b.color,4);shake=3;}});
+    pigs.forEach(p=>{if(!p.active)return;const dx=currentBird.x-p.x,dy=currentBird.y-p.y,d=Math.hypot(dx,dy);if(d<currentBird.radius+p.radius){const nx=dx/d,ny=dy/d,ov=currentBird.radius+p.radius-d;currentBird.x+=nx*ov*0.5;currentBird.y+=ny*ov*0.5;p.x-=nx*ov*0.5;p.y-=ny*ov*0.5;const rvn=(currentBird.vx-p.vx)*nx+(currentBird.vy-p.vy)*ny;if(rvn<0){const imp=-(1+0.4)*rvn/(1/currentBird.mass+1/p.mass);currentBird.vx+=imp*nx/currentBird.mass;currentBird.vy+=imp*ny/currentBird.mass;p.vx-=imp*nx/p.mass;p.vy-=imp*ny/p.mass;}p.health-=Math.hypot(currentBird.vx,currentBird.vy)*12;spawn(p.x,p.y,'#90EE90',4);shake=4;}});
+  }
+  for(let i=0;i<blocks.length;i++){if(!blocks[i].active)continue;for(let j=i+1;j<blocks.length;j++){if(!blocks[j].active)continue;if(rectRect(blocks[i],blocks[j]))resolveRectRect(blocks[i],blocks[j]);}}
+  blocks.forEach(b=>{if(!b.active)return;pigs.forEach(p=>{if(!p.active)return;if(circleRect(p,b)){resolveCircleRect(p,b);if(Math.hypot(b.vx,b.vy)>2)p.health-=Math.hypot(b.vx,b.vy)*4;}});});
+}
+function circleRect(c,r){const cx=Math.max(r.l,Math.min(c.x,r.r)),cy=Math.max(r.t,Math.min(c.y,r.b));return Math.hypot(c.x-cx,c.y-cy)<c.radius;}
+function resolveCircleRect(c,r){const cx=Math.max(r.l,Math.min(c.x,r.r)),cy=Math.max(r.t,Math.min(c.y,r.b)),dx=c.x-cx,dy=c.y-cy,d=Math.hypot(dx,dy);if(d===0)return;const nx=dx/d,ny=dy/d,ov=c.radius-d;if(c.mass>0){c.x+=nx*ov*0.6;c.y+=ny*ov*0.6;}r.x-=nx*ov*0.4;r.y-=ny*ov*0.4;const rvn=(c.vx-r.vx)*nx+(c.vy-r.vy)*ny;if(rvn<0){const imp=-(1+0.4)*rvn/(1/c.mass+1/r.mass);c.vx+=imp*nx/c.mass;c.vy+=imp*ny/c.mass;r.vx-=imp*nx/r.mass;r.vy-=imp*ny/r.mass;r.angularVel+=imp*0.002;}}
+function rectRect(a,b){return a.l<b.r&&a.r>b.l&&a.t<b.b&&a.b>b.t;}
+function resolveRectRect(a,b){const ox=Math.min(a.r-b.l,b.r-a.l),oy=Math.min(a.b-b.t,b.b-a.t);if(ox<oy){const s=a.x<b.x?-1:1;a.x+=s*ox*0.5;b.x-=s*ox*0.5;const tv=a.vx;a.vx=b.vx*0.4;b.vx=tv*0.4;}else{const s=a.y<b.y?-1:1;a.y+=s*oy*0.5;b.y-=s*oy*0.5;const tv=a.vy;a.vy=b.vy*0.4;b.vy=tv*0.4;}}
+
+function drawBG(){
+  const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'#87CEEB');g.addColorStop(0.6,'#B0E0E6');g.addColorStop(1,'#7CB87C');ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(255,255,255,0.85)';[[150,80,60],[450,50,80],[800,100,50],[1050,60,70]].forEach(([x,y,s])=>{ctx.beginPath();ctx.arc(x,y,s*0.5,0,Math.PI*2);ctx.arc(x+s*0.4,y-s*0.1,s*0.4,0,Math.PI*2);ctx.arc(x+s*0.8,y,s*0.45,0,Math.PI*2);ctx.arc(x+s*0.4,y+s*0.15,s*0.35,0,Math.PI*2);ctx.fill();});
+  ctx.fillStyle='#6AAF6A';ctx.beginPath();ctx.moveTo(0,GROUND_Y);for(let x=0;x<=W;x+=50)ctx.lineTo(x,GROUND_Y-Math.sin(x*0.008)*30-Math.sin(x*0.015)*15);ctx.lineTo(W,GROUND_Y);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#5D8A5D';ctx.fillRect(0,GROUND_Y,W,H-GROUND_Y);ctx.strokeStyle='#4A7A4A';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(0,GROUND_Y);ctx.lineTo(W,GROUND_Y);ctx.stroke();
+}
+function drawSlingshot(){
+  const sx=SLING.x,sy=SLING.y;ctx.strokeStyle='#5D3A1A';ctx.lineWidth=8;ctx.beginPath();ctx.moveTo(sx-5,sy+40);ctx.lineTo(sx-15,sy-20);ctx.stroke();ctx.beginPath();ctx.moveTo(sx+5,sy+40);ctx.lineTo(sx+15,sy-20);ctx.stroke();
+  ctx.fillStyle='#8B6914';ctx.fillRect(sx-15,sy+30,30,15);ctx.fillStyle='#6B4F12';ctx.fillRect(sx-20,sy+45,40,15);
+  if(dragging){ctx.strokeStyle='#3E1F0D';ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(sx-15,sy-20);ctx.lineTo(currentBird.x,currentBird.y);ctx.stroke();ctx.beginPath();ctx.moveTo(sx+15,sy-20);ctx.lineTo(currentBird.x,currentBird.y);ctx.stroke();}
+  else{ctx.strokeStyle='#3E1F0D';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(sx-15,sy-20);ctx.quadraticCurveTo(sx,sy-10,sx+15,sy-20);ctx.stroke();}
+}
+function drawTrail(){trail.forEach(p=>{const a=p.life/p.max;ctx.beginPath();ctx.arc(p.x,p.y,p.r*a,0,Math.PI*2);ctx.fillStyle=p.c;ctx.globalAlpha=a*0.6;ctx.fill();ctx.globalAlpha=1;p.life--;});trail=trail.filter(p=>p.life>0);}
+function drawParts(){particles.forEach(p=>{const a=p.life/p.max;ctx.beginPath();ctx.arc(p.x,p.y,p.r*a,0,Math.PI*2);ctx.fillStyle=p.c;ctx.globalAlpha=a;ctx.fill();ctx.globalAlpha=1;p.x+=p.vx;p.y+=p.vy;p.vy+=0.1;p.life--;});particles=particles.filter(p=>p.life>0);}
+function drawNextBirds(){let x=50;birdQueue.forEach(t=>{const b=new Bird(x,GROUND_Y-20,t);b.active=true;b.draw();x+=35;});}
+
+function update(){
+  if(currentBird){currentBird.update();if(birdLaunched){settleTimer++;if(settleTimer>180||currentBird.x>W+50||currentBird.x<-50){currentBird.active=false;settleTimer=0;setTimeout(()=>{if(!checkEnd())loadNextBird();},300);}}}
+  blocks.forEach(b=>b.update());pigs.forEach(p=>p.update());
+  if(shake>0)shake*=0.88;if(shake<0.4)shake=0;checkCollisions();
+}
+function checkEnd(){
+  const alive=pigs.filter(p=>p.active).length;
+  if(alive===0){gameOver=true;score+=birdQueue.length*1000;updateUI();
+    if(currentLevel>=L.length-1){showMsg(`🏆 ${score>10000?'⭐⭐⭐⭐⭐':score>7000?'⭐⭐⭐⭐':score>4000?'⭐⭐⭐':'⭐'}<br>Вы прошли все ${L.length} уровней!<br>Очки: ${score}<br><button onclick="loadLevel(0)">Играть сначала 🔄</button>`);}
+    else{showMsg(`${score>5000?'⭐⭐⭐':score>2500?'⭐⭐':'⭐'}<br>Уровень ${currentLevel+1}/${L.length} пройден!<br>Очки: ${score}<br><button onclick="loadLevel(${currentLevel+1})">Дальше ➡️</button>`);}
+    return true;
+  }
+  if(birdQueue.length===0&&(!currentBird||!currentBird.active)){gameOver=true;showMsg(`😢 Уровень ${currentLevel+1}/${L.length} не пройден!<br><button onclick="loadLevel(currentLevel)">Повтор 🔄</button>`);return true;}
+  return false;
+}
+function draw(){ctx.save();if(shake>0)ctx.translate((Math.random()-0.5)*shake,(Math.random()-0.5)*shake);drawBG();blocks.forEach(b=>b.draw());pigs.forEach(p=>p.draw());drawSlingshot();drawTrail();if(currentBird&&currentBird.active)currentBird.draw();drawParts();drawNextBirds();ctx.restore();}
+function loop(){if(!gameOver)update();draw();requestAnimationFrame(loop);}
+loadLevel(0);loop();
+</script>
+</body>
+</html>
